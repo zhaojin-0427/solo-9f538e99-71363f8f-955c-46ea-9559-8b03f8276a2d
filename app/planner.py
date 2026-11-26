@@ -2,18 +2,31 @@
 from __future__ import annotations
 
 from .engine import (
+    ContinuationSolver,
     Infeasible,
     initial_state,
     plan_prefix,
     reconstruct_prefix_actions,
     replay,
-    solve_continuation,
+    screen_snapshot,
+    visible_pages,
 )
 from .models import RehearsalCreate
+
+ROUTE_NAMES = ("repeat", "coda")
 
 
 def _req_lists(reqs) -> list[list[int]]:
     return [r.pages for r in reqs]
+
+
+def _state_screens(state: tuple) -> dict:
+    """卡点的双屏状态（该拍开始、尚未启动本拍动作时）。"""
+    return {
+        "screen_a": screen_snapshot(state, "A"),
+        "screen_b": screen_snapshot(state, "B"),
+        "visible_pages": visible_pages(state),
+    }
 
 
 def plan_rehearsal(payload: RehearsalCreate) -> dict:
@@ -39,25 +52,26 @@ def plan_rehearsal(payload: RehearsalCreate) -> dict:
     fork_states = prefix.layers[m - 1]
     routes_in = {r.name: _req_lists(r.requirements) for r in payload.routes}
 
-    # 2) 对每个分岔状态分别验证两条路线
-    route_diags: dict[str, dict] = {}
-    for name in ("repeat", "coda"):
-        route_diags[name] = {}
-
+    # 2) 一次试排共用一个求解器：跨分岔状态共享“路线 + 拍号 + 状态”记忆，
+    #    汇合后的重复子问题只试算、只诊断一轮。按原有顺序取首个可行方案。
+    solver = ContinuationSolver(routes_in, fork_req, payload.total_pages, durations)
+    route_failures: dict[int, dict[str, dict]] = {}
     chosen = None
-    for st in sorted(fork_states):
+    sorted_states = sorted(fork_states)
+
+    for index, st in enumerate(sorted_states):
         per_route = {}
-        ok = True
-        for name in ("repeat", "coda"):
-            actions, diag = solve_continuation(
-                st, fork_req, routes_in[name], payload.total_pages, durations
-            )
-            per_route[name] = (actions, diag)
+        blocked: dict[str, dict] = {}
+        for name in ROUTE_NAMES:
+            actions, fail = solver.solve(name, st)
+            per_route[name] = actions
             if actions is None:
-                ok = False
-                route_diags[name][repr(st)] = diag
-        if ok and chosen is None:
+                blocked[name] = _failure_detail(m, fail)
+        if blocked:
+            route_failures[index] = blocked
+        elif chosen is None:
             chosen = (st, per_route)
+            break  # 首个可行方案即最终方案，后续状态无需再试算
 
     if chosen is None:
         raise Infeasible(
@@ -65,8 +79,22 @@ def plan_rehearsal(payload: RehearsalCreate) -> dict:
             {
                 "kind": "no_common_fork_state",
                 "fork_beat": m,
-                "fork_states": [list(st) for st in sorted(fork_states)],
-                "route_blocking": route_diags,
+                "fork_states": [list(st) for st in sorted_states],
+                "fork_state_diagnostics": [
+                    {
+                        "index": index,
+                        "state": list(st),
+                        **_state_screens(st),
+                        "blocked_routes": route_failures[index],
+                    }
+                    for index, st in enumerate(sorted_states)
+                ],
+                # 兼容旧字段：状态键 -> 走不通的路线 -> 卡点
+                "route_blocking": {
+                    _state_key(index, sorted_states[index]): failures
+                    for index, failures in route_failures.items()
+                },
+                "search_stats": dict(solver.stats),
             },
         )
 
@@ -85,8 +113,8 @@ def plan_rehearsal(payload: RehearsalCreate) -> dict:
     assert end_state == fork_state
 
     route_plans = []
-    for name in ("repeat", "coda"):
-        full_actions, _ = per_route[name]          # 第 0 项 = 分岔首拍动作
+    for name in ROUTE_NAMES:
+        full_actions = per_route[name]        # 第 0 项 = 分岔首拍动作
         route_reqs_all = [fork_req] + routes_in[name]
         views, _ = replay(
             fork_state,
@@ -121,4 +149,24 @@ def plan_rehearsal(payload: RehearsalCreate) -> dict:
         "shared_actions": shared_actions,
         "shared_views": shared_views,
         "routes": route_plans,
+        "search_stats": dict(solver.stats),
+    }
+
+
+def _state_key(index: int, state: tuple) -> str:
+    return f"{index}:{repr(state)}"
+
+
+def _failure_detail(fork_beat: int, fail: dict | None) -> dict:
+    """把求解器的失败摘要转成对外诊断（拍号为全局拍号）。"""
+    if fail is None:  # 防御：调用方只在无解时传入
+        return {}
+    state = fail["stuck_state"]
+    return {
+        "beat": fork_beat + fail["stuck_idx"],       # 全局拍号
+        "route_beat": fail["stuck_idx"] + 1,         # 路线内拍号，1 = 分岔首拍
+        "state": list(state),
+        **_state_screens(state),
+        "required_pages": fail["required_pages"],
+        "reason": fail["reason"],
     }

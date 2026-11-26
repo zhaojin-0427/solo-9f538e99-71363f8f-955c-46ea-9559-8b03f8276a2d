@@ -17,7 +17,28 @@
 9. 存在满足两条路线逐拍读谱要求的安排才创建试排；无解返回 `409` 并说明卡点。
 
 求解方法：共用段 BFS 枚举分岔首拍开始时的全部可达状态（带父指针可重建动作）；
-对每个分岔状态分别用备忘录 DFS 验证两条后段；两条都可行即得到方案。
+后段用**一次试排内共享记忆的 DFS**：
+
+- 记忆键为 `(路线, 拍号, 状态)`；状态即两屏的当前页/目标页/剩余换页拍数。
+  只要这三样相同（哪怕来自不同分岔状态、在后段汇合），候选动作就只枚举、
+  试算并诊断 **一轮**；失败结论同样缓存，不重复诊断。
+- 每个记忆项只存“首个可行动作 + 下一拍状态”的常数大小指针或失败摘要，
+  **单状态暂存与余下拍数无关**；成功方案沿指针回溯重建，候选顺序与原逐拍
+  DFS 完全一致，因此可行时仍取原顺序的首个方案。
+- 一旦某分岔状态两条路线都可行即选定，后续状态不再试算。
+
+无解诊断（`409`）：
+
+- 共用段无解：`kind = "prefix_dead_end"`，给首个卡住拍与各状态原因。
+- 共用段可行、但没有一个分岔状态能同时走通两条路线：`kind =
+  "no_common_fork_state"`，`fork_state_diagnostics` 对**每个可达分岔状态**
+  列出 `blocked_routes`（走不通的路线 → 最晚卡点）：
+  `beat`（全局拍号）、`route_beat`（路线内拍号，1 = 分岔首拍）、
+  `state`（该拍开始时的六元组）、`screen_a`/`screen_b`/`visible_pages`
+  （该拍开始时的双屏状态）、`required_pages` 与人类可读 `reason`。
+  `search_stats` 给出展开状态数、记忆命中数、候选试算轮次与无解原因生成次数，
+  便于核对去重效果。
+
 
 ## 启动（Docker Compose）
 
@@ -33,7 +54,7 @@ docker compose up --build
 python3 -m venv --without-pip .venv   # 精简系统可先 bootstrap pip
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/uvicorn app.main:app --reload --port 8000
-.venv/bin/python -m pytest tests/     # 12 个测试
+.venv/bin/python -m pytest tests/     # 25 个测试（12 个原有 + 13 个搜索/诊断专项）
 ```
 
 ## API
@@ -70,16 +91,18 @@ curl -s -X POST localhost:8000/sessions/<sid>/step -H 'Content-Type: application
 ```
 
 `examples/infeasible.json` 是无解示例（第 2 拍要求同拍看见 1、3 页，但 3 页换入需 3 拍）。
+`examples/no_common_fork.json` 是另一种无解（共用段可行但每个分岔状态都走不通后续路线），
+可看到 409 的逐状态卡点结构。
 
 ## 目录
 
 ```
 app/
-  engine.py    拍状态机、共用段 BFS、后段 DFS、无解诊断
-  planner.py   顶层规划（组合共用段与两条路线）
+  engine.py    拍状态机、共用段 BFS、共享记忆后段 DFS、无解诊断
+  planner.py   顶层规划（组合共用段与两条路线、组装 409 诊断）
   models.py    请求/响应模型与输入校验
   store.py     进程内存储（试排、试走会话）
   main.py      FastAPI 路由
-tests/         12 个端到端与引擎测试（含“口令来时仍在换页”场景）
+tests/         25 个测试（含汇合去重、卡点诊断、暂存大小、逐拍试走）
 examples/      可行 / 无解请求样例
 ```

@@ -242,54 +242,163 @@ def reconstruct_prefix_actions(
 
 
 # --------------------------------------------------------------------------- #
-# 后段：备忘录 DFS（分岔首拍起，含分岔首拍；分岔首拍要求沿用共用段最后一拍）
+# 后段：一次试排内共享记忆的 DFS
+#
+# 记忆键 = (路线, 拍号, 状态)，状态即 (a_page, a_to, a_rem, b_page, b_to, b_rem)。
+# 因此只要路线、拍号以及两屏的当前页/目标页/剩余换页拍数全部相同，候选动作
+# 就只枚举、试算并诊断一轮；不同分岔状态在后段汇合时可直接复用先前结果。
+#
+# 每个键只保存常数大小的“首个可行动作 + 后继状态”指针或失败摘要，
+# 不保存整条动作序列，所以单个状态的暂存大小与余下拍数无关。
+# 成功方案在回溯时沿指针重建，顺序与逐拍 DFS 的候选顺序一致。
 # --------------------------------------------------------------------------- #
-def solve_continuation(
-    fork_start_state: tuple,
-    fork_req: list[int],
-    route_reqs: list[list[int]],
-    total_pages: int,
-    durations: dict[int, int],
-) -> tuple[list | None, dict]:
-    """返回 (动作序列 or None, 诊断)。动作序列第 0 项对应分岔首拍。"""
-    all_reqs = [fork_req] + route_reqs
-    memo: dict[tuple, object] = {}       # (state, idx) -> 动作序列 or False
-    deepest = {"idx": -1, "state": None, "reasons": []}
+@dataclass(frozen=True, slots=True)
+class _Ok:
+    """可行记忆项：指针指向本拍选中的动作与下一拍状态（终局无后继）。"""
 
-    def dfs(state: tuple, idx: int):
-        key = (state, idx)
-        if key in memo:
-            return memo[key]
-        if idx == len(all_reqs):
-            memo[key] = []
-            return []
-        if idx > deepest["idx"]:
-            deepest.update(idx=idx, state=state, reasons=[])
-        req = all_reqs[idx]
-        for action in candidate_actions(state, total_pages):
-            during = _state_after_start(state, action, durations)
+    action: object | None = None
+    next_state: tuple | None = None
+    terminal: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Fail:
+    """无解记忆项：最晚卡住的拍号（路线内 0 基）、该拍开始状态、要求与原因。
+
+    字段大小只与候选动作数量（页数）有关，与余下拍数无关。
+    """
+
+    idx: int
+    state: tuple
+    required: tuple
+    reason: str
+
+
+class ContinuationSolver:
+    """一次试排共用的后段求解器（跨分岔状态、跨同一条路线的重复子问题）。"""
+
+    def __init__(
+        self,
+        routes: dict[str, list[list[int]]],
+        fork_req: list[int],
+        total_pages: int,
+        durations: dict[int, int],
+    ):
+        # 第 0 拍是分岔首拍（沿用共用段最后一拍的读谱要求），其后为路线各拍。
+        self._reqs = {
+            name: (tuple(fork_req),) + tuple(tuple(r) for r in reqs)
+            for name, reqs in routes.items()
+        }
+        self.total_pages = total_pages
+        self.durations = durations
+        self.memo: dict[tuple, _Ok | _Fail] = {}
+        self.stats = {
+            "expanded_states": 0,     # 实际展开（枚举候选动作）的键数
+            "memo_hits": 0,           # 命中共享记忆、未重复试算的次数
+            "candidate_trials": 0,    # 候选动作试算总轮次
+            "dead_end_diagnoses": 0,  # 生成无解原因文本的次数（去重的直接证据）
+            "memo_entries": 0,
+        }
+
+    # ---- 对外 ------------------------------------------------------------- #
+    def solve(self, route_name: str, start_state: tuple) -> tuple[list | None, dict | None]:
+        """返回 (动作序列 or None, 失败摘要 or None)；动作第 0 项对应分岔首拍。
+
+        失败摘要为 {"stuck_idx", "stuck_state", "required_pages", "reason"}，
+        其中 stuck_idx 是最晚卡住的路线内拍号（0 基，0 = 分岔首拍），
+        stuck_state 是该拍开始时的双屏状态。
+        """
+        if route_name not in self._reqs:
+            raise KeyError(route_name)
+        root = self._dfs(route_name, 0, start_state)
+        self.stats["memo_entries"] = len(self.memo)
+        if isinstance(root, _Ok):
+            return self._rebuild(route_name, start_state), None
+        return None, {
+            "stuck_idx": root.idx,
+            "stuck_state": root.state,
+            "required_pages": list(root.required),
+            "reason": root.reason,
+        }
+
+    # ---- 内部 ------------------------------------------------------------- #
+    def _dfs(self, route: str, idx: int, state: tuple) -> _Ok | _Fail:
+        key = (route, idx, state)
+        cached = self.memo.get(key)
+        if cached is not None:
+            self.stats["memo_hits"] += 1
+            return cached
+
+        reqs = self._reqs[route]
+        if idx == len(reqs):
+            entry = _Ok(terminal=True)
+            self.memo[key] = entry
+            return entry
+
+        self.stats["expanded_states"] += 1
+        req = reqs[idx]
+        best_fail: _Fail | None = None
+        failed_outcomes: list[str] = []
+
+        for action in candidate_actions(state, self.total_pages):
+            self.stats["candidate_trials"] += 1
+            during = _state_after_start(state, action, self.durations)
             if not requirement_satisfied(during, req):
+                failed_outcomes.append(_outcome_text(action, during))
                 continue
-            new_state, _ = step(state, action, durations)
-            tail = dfs(new_state, idx + 1)
-            if tail is not False:
-                memo[key] = [action] + tail
-                return memo[key]
-        if idx == deepest["idx"]:
-            deepest["reasons"] = _dead_end_details(
-                [state], req, total_pages, durations
-            )
-        memo[key] = False
-        return False
+            new_state, _ = step(state, action, self.durations)
+            child = self._dfs(route, idx + 1, new_state)
+            if isinstance(child, _Ok):
+                # 候选顺序不变：首个可行的动作即本状态的最优解。
+                entry = _Ok(action=action, next_state=new_state)
+                self.memo[key] = entry
+                return entry
+            # 取子树中最晚卡住的拍号；同深度保留先枚举到的分支。
+            if best_fail is None or child.idx > best_fail.idx:
+                best_fail = child
 
-    actions = dfs(fork_start_state, 0)
-    diag = {
-        "beats_planned": len(all_reqs),
-        "deepest_reached_beat": deepest["idx"],  # 0 = 连分岔首拍都过不去
-        "blocking_state": deepest["state"],
-        "blocking_reasons": deepest["reasons"],
-    }
-    return (actions if actions is not False else None), diag
+        if best_fail is None:
+            self.stats["dead_end_diagnoses"] += 1
+            fail = _Fail(
+                idx=idx,
+                state=state,
+                required=tuple(req),
+                reason=self._dead_end_reason(state, req, failed_outcomes),
+            )
+        else:
+            fail = best_fail
+        self.memo[key] = fail
+        return fail
+
+    def _rebuild(self, route: str, start_state: tuple) -> list:
+        actions: list = []
+        idx = 0
+        state = start_state
+        while True:
+            entry = self.memo[(route, idx, state)]
+            assert isinstance(entry, _Ok)
+            if entry.terminal:
+                return actions
+            actions.append(entry.action)
+            state = entry.next_state
+            idx += 1
+
+    def _dead_end_reason(self, state: tuple, req, failed_outcomes: list[str]) -> str:
+        if controller_busy(state):
+            busy = [f"{sc} 屏换页还剩 {_rem(state, sc)} 拍" for sc in SCREENS if is_turning(state, sc)]
+            return (
+                f"控制器忙（{'，'.join(busy)}），本拍不能启动换页；"
+                f"当前可见 {visible_pages(state)}，要求看见 {list(req)}，无法满足"
+            )
+        return (
+            f"要求看见 {list(req)}，本拍全部候选动作均不满足："
+            + "；".join(failed_outcomes)
+        )
+
+
+def _outcome_text(action, during: tuple) -> str:
+    label = "等待" if action is None else f"{action[0]} 屏换至第 {action[1]} 页"
+    return f"{label}→可见{visible_pages(during)}"
 
 
 # --------------------------------------------------------------------------- #
